@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -203,8 +205,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
                   meId: me.id,
                   controller: _plannerController,
                   onPageChanged: (p) => setState(() => _plannerPage = p),
-                  onClaim: (id, tid) async {},
-                  onUnclaim: (id, tid) async {},
+                  onClaim: (id, tid, {all = false}) async {},
+                  onUnclaim: (id, tid, {all = false}) async {},
                   onComplete: (id) => _completePersonal(me.id, id),
                   onOpen: (instance) =>
                       _openPersonalTaskDetails(context, me, instance),
@@ -215,8 +217,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
               return _BoardList(
                 instances: board,
                 meId: me.id,
-                onClaim: (id, tid) async {},
-                onUnclaim: (id, tid) async {},
+                onClaim: (id, tid, {all = false}) async {},
+                onUnclaim: (id, tid, {all = false}) async {},
                 onComplete: (id) => _completePersonal(me.id, id),
                 onOpen: (instance) =>
                     _openPersonalTaskDetails(context, me, instance),
@@ -682,10 +684,10 @@ class _TasksPageState extends ConsumerState<TasksPage> {
                 .toList();
         final filtered = _applyFilter(live, me.id, loadedTemplates ?? []);
 
-        Future<void> onClaim(String id, String tid) =>
-            _claim(guildId, me.id, id, tid);
-        Future<void> onUnclaim(String id, String tid) =>
-            _unclaim(guildId, me.id, id, tid);
+        Future<void> onClaim(String id, String tid, {bool all = false}) =>
+            _claim(guildId, me.id, id, tid, all: all);
+        Future<void> onUnclaim(String id, String tid, {bool all = false}) =>
+            _unclaim(guildId, me.id, id, tid, all: all);
         Future<void> onComplete(String id) => _complete(guildId, me.id, id);
         Future<void> onOpen(TaskInstance i) =>
             _openTaskDetails(context, guildId, i);
@@ -934,37 +936,13 @@ class _TasksPageState extends ConsumerState<TasksPage> {
     return out;
   }
 
+  /// Claimt één taak (`all` = alle toekomstige van dit template). Geen dialoog:
+  /// de taakkaart biedt "alles" een paar seconden na het claimen aan.
   Future<void> _claim(
-      String guildId, String meId, String instanceId, String templateId) async {
-    final templates = ref.read(_templatesProvider(guildId)).value ?? [];
-    final tmpl = templates.where((t) => t.id == templateId).firstOrNull;
-
-    bool claimAll = false;
-    if (tmpl?.isRepeatable == true) {
-      final choice = await showDialog<bool>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: const Text('Claimen'),
-          content: const Text(
-              'Wil je alleen deze taak claimen of alle toekomstige?'),
-          actions: [
-            OutlinedButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: const Text('Alleen deze'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: const Text('Alle toekomstige'),
-            ),
-          ],
-        ),
-      );
-      if (choice == null) return;
-      claimAll = choice;
-    }
-
+      String guildId, String meId, String instanceId, String templateId,
+      {bool all = false}) async {
     try {
-      if (claimAll) {
+      if (all) {
         await ref.read(taskMvpRepoProvider).claimAllFutureInstances(
               guildId: guildId,
               templateId: templateId,
@@ -977,11 +955,6 @@ class _TasksPageState extends ConsumerState<TasksPage> {
               userId: meId,
             );
       }
-      ref.invalidate(_weekInstancesProvider);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(claimAll ? '\u2713 Alles geclaimd' : '\u2713 Geclaimd'),
-      ));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -990,36 +963,10 @@ class _TasksPageState extends ConsumerState<TasksPage> {
   }
 
   Future<void> _unclaim(
-      String guildId, String meId, String instanceId, String templateId) async {
-    final templates = ref.read(_templatesProvider(guildId)).value ?? [];
-    final tmpl = templates.where((t) => t.id == templateId).firstOrNull;
-
-    bool unclaimAll = false;
-    if (tmpl?.isRepeatable == true) {
-      final choice = await showDialog<bool>(
-        context: context,
-        builder: (c) => AlertDialog(
-          title: const Text('Unclaimen'),
-          content: const Text(
-              'Wil je alleen deze taak unclaimen of alle toekomstige?'),
-          actions: [
-            OutlinedButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: const Text('Alleen deze'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: const Text('Alle toekomstige'),
-            ),
-          ],
-        ),
-      );
-      if (choice == null) return;
-      unclaimAll = choice;
-    }
-
+      String guildId, String meId, String instanceId, String templateId,
+      {bool all = false}) async {
     try {
-      if (unclaimAll) {
+      if (all) {
         await ref.read(taskMvpRepoProvider).unclaimAllFutureInstances(
               guildId: guildId,
               templateId: templateId,
@@ -1032,12 +979,6 @@ class _TasksPageState extends ConsumerState<TasksPage> {
               userId: meId,
             );
       }
-      ref.invalidate(_weekInstancesProvider);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content:
-            Text(unclaimAll ? '\u2713 Alles losgelaten' : 'Task unclaimed.'),
-      ));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -1506,8 +1447,9 @@ Future<void> _editGroupFlow(
 class _BoardList extends StatelessWidget {
   final List<TaskInstance> instances;
   final String meId;
-  final Future<void> Function(String id, String templateId) onClaim;
-  final Future<void> Function(String id, String templateId) onUnclaim;
+  final Future<void> Function(String id, String templateId, {bool all}) onClaim;
+  final Future<void> Function(String id, String templateId, {bool all})
+      onUnclaim;
   final Future<void> Function(String id) onComplete;
   final Future<void> Function(TaskInstance instance) onOpen;
   final bool showClaim;
@@ -1584,8 +1526,9 @@ class _PlannerView extends StatelessWidget {
   final String meId;
   final PageController controller;
   final ValueChanged<int> onPageChanged;
-  final Future<void> Function(String id, String templateId) onClaim;
-  final Future<void> Function(String id, String templateId) onUnclaim;
+  final Future<void> Function(String id, String templateId, {bool all}) onClaim;
+  final Future<void> Function(String id, String templateId, {bool all})
+      onUnclaim;
   final Future<void> Function(String id) onComplete;
   final Future<void> Function(TaskInstance instance) onOpen;
   final bool showClaim;
@@ -1699,8 +1642,9 @@ class _PlannerPage extends StatelessWidget {
   final List<TaskInstance> items;
   final String meId;
   final bool showClaim;
-  final Future<void> Function(String id, String templateId) onClaim;
-  final Future<void> Function(String id, String templateId) onUnclaim;
+  final Future<void> Function(String id, String templateId, {bool all}) onClaim;
+  final Future<void> Function(String id, String templateId, {bool all})
+      onUnclaim;
   final Future<void> Function(String id) onComplete;
   final Future<void> Function(TaskInstance instance) onOpen;
 
@@ -2012,11 +1956,15 @@ class _StatsRow extends StatelessWidget {
   }
 }
 
-class _TaskCard extends StatelessWidget {
+/// Wat de claim-knop kort aanbiedt nadat je net (un)claimde.
+enum _ClaimOffer { none, claimAll, unclaimAll }
+
+class _TaskCard extends StatefulWidget {
   final TaskInstance i;
   final String meId;
-  final Future<void> Function(String id, String templateId) onClaim;
-  final Future<void> Function(String id, String templateId) onUnclaim;
+  final Future<void> Function(String id, String templateId, {bool all}) onClaim;
+  final Future<void> Function(String id, String templateId, {bool all})
+      onUnclaim;
   final Future<void> Function(String id) onComplete;
   final VoidCallback onOpen;
   final bool showClaim;
@@ -2032,7 +1980,54 @@ class _TaskCard extends StatelessWidget {
   });
 
   @override
+  State<_TaskCard> createState() => _TaskCardState();
+}
+
+class _TaskCardState extends State<_TaskCard> {
+  Timer? _offerTimer;
+  _ClaimOffer _offer = _ClaimOffer.none;
+
+  @override
+  void dispose() {
+    _offerTimer?.cancel();
+    super.dispose();
+  }
+
+  /// Tik: meteen (un)claimen. Daarna een paar seconden de "alles"-knop; blijft die
+  /// ongebruikt, dan valt de knop terug op het (un)claim-icoon.
+  Future<void> _toggleClaim() async {
+    final i = widget.i;
+    final mine = i.claimedByUserId == widget.meId;
+    _offerTimer?.cancel();
+    setState(() => _offer = _ClaimOffer.none);
+    await (mine
+        ? widget.onUnclaim(i.id, i.templateId)
+        : widget.onClaim(i.id, i.templateId));
+    if (!mounted) return;
+    setState(
+        () => _offer = mine ? _ClaimOffer.unclaimAll : _ClaimOffer.claimAll);
+    _offerTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted) setState(() => _offer = _ClaimOffer.none);
+    });
+  }
+
+  Future<void> _applyToAll() async {
+    final i = widget.i;
+    final offer = _offer;
+    _offerTimer?.cancel();
+    setState(() => _offer = _ClaimOffer.none);
+    await (offer == _ClaimOffer.unclaimAll
+        ? widget.onUnclaim(i.id, i.templateId, all: true)
+        : widget.onClaim(i.id, i.templateId, all: true));
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final i = widget.i;
+    final meId = widget.meId;
+    final onComplete = widget.onComplete;
+    final onOpen = widget.onOpen;
+    final showClaim = widget.showClaim;
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final canClaim = i.status == TaskInstanceStatus.open ||
@@ -2139,15 +2134,35 @@ class _TaskCard extends StatelessWidget {
                     Row(
                       children: [
                         if (showClaim && canClaim)
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            tooltip: isClaimedByMe ? 'Laat los' : 'Claim',
-                            onPressed: () => isClaimedByMe
-                                ? onUnclaim(i.id, i.templateId)
-                                : onClaim(i.id, i.templateId),
-                            icon: Icon(isClaimedByMe
-                                ? Icons.person_remove_outlined
-                                : Icons.person_add_alt_1_outlined),
+                          AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 220),
+                            transitionBuilder: (child, anim) =>
+                                ScaleTransition(scale: anim, child: child),
+                            child: _offer == _ClaimOffer.none
+                                ? IconButton(
+                                    key: ValueKey(isClaimedByMe),
+                                    visualDensity: VisualDensity.compact,
+                                    tooltip:
+                                        isClaimedByMe ? 'Laat los' : 'Claim',
+                                    onPressed: _toggleClaim,
+                                    icon: Icon(
+                                      isClaimedByMe
+                                          ? Icons.person
+                                          : Icons.person_add_alt_1_outlined,
+                                      color: cs.secondary,
+                                    ),
+                                  )
+                                : FilledButton.tonal(
+                                    key: const ValueKey('all'),
+                                    style: FilledButton.styleFrom(
+                                        visualDensity: VisualDensity.compact),
+                                    onPressed: _applyToAll,
+                                    child: Tooltip(
+                                      message: 'Alle toekomstige',
+                                      child: Icon(Icons.done_all,
+                                          size: 20, color: cs.secondary),
+                                    ),
+                                  ),
                           ),
                         const Spacer(),
                         if (canComplete)
