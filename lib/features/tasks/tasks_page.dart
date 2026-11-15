@@ -293,6 +293,9 @@ class _TasksPageState extends ConsumerState<TasksPage> {
           from: _weekStart,
           to: _weekEnd,
         );
+    await ref
+        .read(taskMvpRepoProvider)
+        .ensureRollingInstances(guildId: guildId);
     await ref.read(taskMvpRepoProvider).markOverdueAsMissed(guildId: guildId);
   }
 
@@ -400,6 +403,7 @@ class _TasksPageState extends ConsumerState<TasksPage> {
       TaskScheduleType.weekly: 'Wekelijks',
       TaskScheduleType.monthly: 'Maandelijks',
       TaskScheduleType.everyXDays: 'Elke X dagen',
+      TaskScheduleType.rolling: 'Na X dagen',
     };
 
     final action = await showDialog<String>(
@@ -664,6 +668,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
     final templatesAsync = ref.watch(_templatesProvider(guildId));
     final groups =
         ref.watch(_coopGroupsProvider(guildId)).value ?? const <TaskGroup>[];
+    final rolling = ref.watch(_rollingInstancesProvider(guildId)).value ??
+        const <TaskInstance>[];
     final partner = ref.watch(partnerProvider);
     final together = me.weeklyPoints + (partner?.weeklyPoints ?? 0);
 
@@ -682,7 +688,14 @@ class _TasksPageState extends ConsumerState<TasksPage> {
             : instances
                 .where((i) => loadedTemplates.any((t) => t.id == i.templateId))
                 .toList();
-        final filtered = _applyFilter(live, me.id, loadedTemplates ?? []);
+        final rollingLive = loadedTemplates == null
+            ? rolling
+            : rolling
+                .where((i) => loadedTemplates.any((t) => t.id == i.templateId))
+                .toList();
+        // rolling-taken hebben geen week: ze doen mee in filter, board en kalender
+        final filtered = _applyFilter(
+            [...live, ...rollingLive], me.id, loadedTemplates ?? []);
 
         Future<void> onClaim(String id, String tid, {bool all = false}) =>
             _claim(guildId, me.id, id, tid, all: all);
@@ -734,6 +747,37 @@ class _TasksPageState extends ConsumerState<TasksPage> {
         final loose = _boardViewInstances(filtered)
             .where((i) => i.groupId == null || !groupIds.contains(i.groupId))
             .toList();
+        final scheduled = loose.where((i) => !i.isRolling).toList();
+        // aan de beurt (vroegste datum) eerst
+        final repeating = loose.where((i) => i.isRolling).toList()
+          ..sort((a, b) => a.scheduledFor.compareTo(b.scheduledFor));
+
+        List<Widget> taskSection(String title, List<TaskInstance> items) => [
+              SliverToBoxAdapter(
+                child: _SectionLabel(title: title, count: items.length),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                sliver: SliverList.builder(
+                  itemCount: items.length,
+                  itemBuilder: (context, idx) {
+                    final i = items[idx];
+                    return EnterMotion(
+                      key: ValueKey(i.id),
+                      delayMs: 40 + (idx < 8 ? idx : 8) * 28,
+                      child: _TaskCard(
+                        i: i,
+                        meId: me.id,
+                        onClaim: onClaim,
+                        onUnclaim: onUnclaim,
+                        onComplete: onComplete,
+                        onOpen: () => onOpen(i),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ];
 
         final bg = Theme.of(context).scaffoldBackgroundColor;
         return RefreshIndicator(
@@ -783,35 +827,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
                   ),
                 ),
               ],
-              if (loose.isNotEmpty) ...[
-                SliverToBoxAdapter(
-                  child: _SectionLabel(
-                    title: 'Taken',
-                    count: loose.length,
-                  ),
-                ),
-                SliverPadding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  sliver: SliverList.builder(
-                    itemCount: loose.length,
-                    itemBuilder: (context, idx) {
-                      final i = loose[idx];
-                      return EnterMotion(
-                        key: ValueKey(i.id),
-                        delayMs: 40 + (idx < 8 ? idx : 8) * 28,
-                        child: _TaskCard(
-                          i: i,
-                          meId: me.id,
-                          onClaim: onClaim,
-                          onUnclaim: onUnclaim,
-                          onComplete: onComplete,
-                          onOpen: () => onOpen(i),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
+              if (scheduled.isNotEmpty) ...taskSection('Taken', scheduled),
+              if (repeating.isNotEmpty) ...taskSection('Herhaald', repeating),
               if (quests.isEmpty && loose.isEmpty)
                 SliverFillRemaining(
                   hasScrollBody: false,
@@ -1201,6 +1218,16 @@ class _TasksPageState extends ConsumerState<TasksPage> {
                     onChanged: (v) =>
                         setS(() => schedule = v ?? TaskScheduleType.daily),
                   ),
+                  if (schedule == TaskScheduleType.rolling) ...[
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: intervalC,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                          labelText: 'Dagen na laatste keer',
+                          helperText: '0 = altijd beschikbaar'),
+                    ),
+                  ],
                   if (schedule == TaskScheduleType.everyXDays) ...[
                     const SizedBox(height: 10),
                     TextField(
@@ -1305,7 +1332,8 @@ class _TasksPageState extends ConsumerState<TasksPage> {
       scheduleType: isOneTime ? TaskScheduleType.custom : schedule,
       intervalValue: int.tryParse(intervalC.text.trim()) ?? 1,
       defaultAssigneeUserId: null,
-      takeoverAfterMinutes: 60,
+      // wekelijks blijft de hele week open (zie MCP: WEEKLY_TAKEOVER_MINUTES)
+      takeoverAfterMinutes: schedule == TaskScheduleType.weekly ? 8700 : 60,
       carryOverPolicy: 'double_next_success',
       dueHour: dueHour,
       scheduledDate: isOneTime ? scheduledDate : null,
@@ -1362,6 +1390,11 @@ final _weekInstancesProvider =
         weekStart: arg.start,
         weekEnd: arg.end,
       );
+});
+
+final _rollingInstancesProvider =
+    StreamProvider.autoDispose.family<List<TaskInstance>, String>((ref, gid) {
+  return ref.read(taskMvpRepoProvider).watchRollingInstances(gid);
 });
 
 final _coopGroupsProvider =
@@ -1568,9 +1601,10 @@ class _PlannerView extends StatelessWidget {
     final dayItems = List.generate(7, (_) => <TaskInstance>[]);
     for (final i in visible) {
       final tmpl = templates.where((t) => t.id == i.templateId).firstOrNull;
-      final flexible = tmpl != null &&
-          (tmpl.scheduleType == TaskScheduleType.weekly ||
-              tmpl.scheduleType == TaskScheduleType.monthly);
+      final flexible = i.isRolling ||
+          (tmpl != null &&
+              (tmpl.scheduleType == TaskScheduleType.weekly ||
+                  tmpl.scheduleType == TaskScheduleType.monthly));
       final d = DateTime(
           i.scheduledFor.year, i.scheduledFor.month, i.scheduledFor.day);
       final idx = (d.difference(start).inHours / 24).round();
@@ -2046,10 +2080,23 @@ class _TaskCardState extends State<_TaskCard> {
     };
     final muted =
         theme.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
+    // rolling: geen deadline; wel hoe lang geleden en of hij al aan de beurt is
+    final today = DateTime.now();
+    final todayStart = DateTime(today.year, today.month, today.day);
+    final dueDay =
+        DateTime(i.scheduledFor.year, i.scheduledFor.month, i.scheduledFor.day);
+    final daysUntil = (dueDay.difference(todayStart).inHours / 24).round();
+    final notDue = i.isRolling && daysUntil > 0;
+    final last = i.lastCompletedAt;
+    final daysSince = last == null
+        ? null
+        : todayStart
+            .difference(DateTime(last.year, last.month, last.day))
+            .inDays;
 
     return AnimatedOpacity(
       duration: const Duration(milliseconds: 300),
-      opacity: done ? 0.6 : 1,
+      opacity: done ? 0.6 : (notDue ? 0.8 : 1),
       child: Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: Card(
@@ -2092,12 +2139,30 @@ class _TaskCardState extends State<_TaskCard> {
                             const SizedBox(height: 2),
                             Row(
                               children: [
-                                Icon(Icons.schedule,
-                                    size: 13, color: cs.onSurfaceVariant),
-                                const SizedBox(width: 4),
-                                Text(
-                                    '${_dayNl(i.dueAt)} ${DateFormat('HH:mm').format(i.dueAt)}',
-                                    style: muted),
+                                if (i.isRolling) ...[
+                                  Icon(Icons.history,
+                                      size: 14, color: cs.onSurfaceVariant),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                      daysSince == null
+                                          ? '\u2013'
+                                          : '${daysSince}d',
+                                      style: muted),
+                                  if (notDue) ...[
+                                    const SizedBox(width: 10),
+                                    Icon(Icons.hourglass_empty,
+                                        size: 13, color: cs.onSurfaceVariant),
+                                    const SizedBox(width: 4),
+                                    Text('${daysUntil}d', style: muted),
+                                  ],
+                                ] else ...[
+                                  Icon(Icons.schedule,
+                                      size: 13, color: cs.onSurfaceVariant),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                      '${_dayNl(i.dueAt)} ${DateFormat('HH:mm').format(i.dueAt)}',
+                                      style: muted),
+                                ],
                                 if (showClaim && i.claimedByUserId != null) ...[
                                   const SizedBox(width: 10),
                                   Icon(

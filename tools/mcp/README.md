@@ -31,6 +31,10 @@ Optioneel: `RPG_ACTOR_UID` (wie in de activiteitenlog staat, standaard `mcp`).
 
 Alle schrijf-tools hebben `dryRun` om eerst te previewen.
 
+**Schema's** voor taken: `once`, `daily`, `weekly`, `monthly`, `everyXDays` en `rolling`.
+`rolling` = geen deadline: de taak komt `intervalDays` dagen na de laatste keer terug (0 = altijd
+beschikbaar, bv. vuilnis). Er is steeds één open instance; afronden zet de volgende klaar.
+
 ## Voorbeeldprompts
 
 - "Maak voor huishouden X deze taken: stofzuigen (15 coins, wekelijks, cleaning), wc schoonmaken (20, wekelijks), prullenbak (5, dagelijks, admin). Doe eerst een dry run."

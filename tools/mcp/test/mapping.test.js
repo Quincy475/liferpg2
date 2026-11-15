@@ -70,3 +70,21 @@ test("update: alleen meegegeven velden, schema-wissel triggert regenerate", () =
   assert.throws(() => toTemplatePatch({ id: "x" }), /geen velden/);
   assert.throws(() => toTemplatePatch({ id: "x", schedule: "once" }), /date/);
 });
+
+test("rolling: geen deadline-velden nodig, interval 0 toegestaan", () => {
+  const d = toTemplateData(taskSchema.parse({ title: "Vuilnis", schedule: "rolling", intervalDays: 0 }));
+  assert.equal(d.scheduleType, "rolling");
+  assert.equal(d.isRepeatable, true);
+  assert.equal(d.intervalValue, 0);
+  const w = toTemplateData(taskSchema.parse({ title: "WC", schedule: "rolling", intervalDays: 7 }));
+  assert.equal(w.intervalValue, 7);
+  assert.throws(() => toTemplateData(taskSchema.parse({ title: "x", schedule: "everyXDays", intervalDays: 0 })), /intervalDays/);
+});
+
+test("update: naar rolling zet interval en triggert regenerate", () => {
+  const r = toTemplatePatch({ id: "x", schedule: "rolling", intervalDays: 3 });
+  assert.equal(r.patch.scheduleType, "rolling");
+  assert.equal(r.patch.intervalValue, 3);
+  assert.equal(r.regenerate, true);
+  assert.equal(toTemplatePatch({ id: "x", intervalDays: 5 }).patch.intervalValue, 5);
+});

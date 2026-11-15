@@ -6,7 +6,7 @@ import { z } from "zod";
 // LET OP: de app slaat skills op als index in deze volgorde (enums.dart).
 // Alleen achteraan toevoegen, nooit herschikken.
 export const SKILLS = ["cooking", "cleaning", "fixing", "laundry", "admin"];
-export const SCHEDULES = ["once", "daily", "weekly", "monthly", "everyXDays"];
+export const SCHEDULES = ["once", "daily", "weekly", "monthly", "everyXDays", "rolling"];
 export const RARITIES = ["common", "rare", "epic", "legendary"];
 
 export const taskSchema = z.object({
@@ -16,8 +16,10 @@ export const taskSchema = z.object({
   description: z.string().max(500).default(""),
   skill: z.enum(SKILLS).optional().describe("Skill die XP krijgt."),
   schedule: z.enum(SCHEDULES).default("daily")
-    .describe("once = eenmalig (gebruik date), daily/weekly/monthly, of everyXDays (gebruik intervalDays)."),
-  intervalDays: z.number().int().min(1).max(365).default(1),
+    .describe("once = eenmalig (date), daily/weekly/monthly, everyXDays (intervalDays), of rolling: geen deadline, " +
+      "komt intervalDays dagen na de laatste keer terug (0 = altijd beschikbaar, bv. vuilnis)."),
+  intervalDays: z.number().int().min(0).max(365).default(1)
+    .describe("everyXDays: elke X dagen (min 1). rolling: X dagen na de laatste keer (0 = altijd beschikbaar)."),
   dueHour: z.number().int().min(0).max(23).default(22).describe("Deadline-uur (0-23)."),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "verwacht YYYY-MM-DD").optional()
     .describe("Alleen voor schedule=once."),
@@ -31,7 +33,7 @@ export const taskUpdateSchema = z.object({
   description: z.string().max(500).optional(),
   skill: z.enum(SKILLS).optional(),
   schedule: z.enum(SCHEDULES).optional(),
-  intervalDays: z.number().int().min(1).max(365).optional(),
+  intervalDays: z.number().int().min(0).max(365).optional(),
   dueHour: z.number().int().min(0).max(23).optional(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 });
@@ -53,6 +55,9 @@ export const shopItemSchema = z.object({
 /** Eén taak → template-velden zoals TaskTemplate.toMap (zonder timestamps). */
 export function toTemplateData(t, { groupId = null } = {}) {
   const once = t.schedule === "once";
+  if (t.schedule === "everyXDays" && t.intervalDays < 1) {
+    throw new Error(`Taak "${t.title}": everyXDays vereist intervalDays >= 1.`);
+  }
   if (once && !t.date) {
     throw new Error(`Taak "${t.title}": schedule "once" vereist een date (YYYY-MM-DD).`);
   }
@@ -62,10 +67,10 @@ export function toTemplateData(t, { groupId = null } = {}) {
     coinsBase: t.coins,
     isRepeatable: !once,
     scheduleType: once ? "custom" : t.schedule,
-    intervalValue: t.schedule === "everyXDays" ? t.intervalDays : 1,
+    intervalValue: t.schedule === "everyXDays" || t.schedule === "rolling" ? t.intervalDays : 1,
     defaultAssigneeUserId: null,
     claimableByUserIds: [],
-    takeoverAfterMinutes: t.schedule === "weekly" ? WEEKLY_TAKEOVER_MINUTES : 60, // anders: default van de taakdialoog
+    takeoverAfterMinutes: t.schedule === "weekly" ? WEEKLY_TAKEOVER_MINUTES : 60, // anders: default van de taakdialoog (rolling: niet gebruikt)
     carryOverPolicy: "double_next_success",
     active: true,
     dueHour: t.dueHour,
@@ -92,9 +97,17 @@ export function toTemplatePatch(u) {
     if (once && !u.date) throw new Error(`Taak ${u.id}: schedule "once" vereist een date (YYYY-MM-DD).`);
     patch.isRepeatable = !once;
     patch.scheduleType = once ? "custom" : u.schedule;
-    patch.intervalValue = u.schedule === "everyXDays" ? (u.intervalDays ?? 1) : 1;
+    if (u.schedule === "everyXDays" && (u.intervalDays ?? 1) < 1) {
+      throw new Error(`Taak ${u.id}: everyXDays vereist intervalDays >= 1.`);
+    }
+    patch.intervalValue =
+      u.schedule === "everyXDays" ? (u.intervalDays ?? 1) : u.schedule === "rolling" ? (u.intervalDays ?? 0) : 1;
     patch.takeoverAfterMinutes = u.schedule === "weekly" ? WEEKLY_TAKEOVER_MINUTES : 60;
     patch.scheduledDate = once ? u.date : null;
+  }
+  if (u.intervalDays !== undefined && u.schedule === undefined) {
+    // alleen het interval wijzigen (bv. rolling 7 -> 5 dagen)
+    patch.intervalValue = u.intervalDays;
   }
   if (Object.keys(patch).length === 0) throw new Error(`Taak ${u.id}: geen velden om te wijzigen.`);
   return { patch, regenerate: u.schedule !== undefined || u.dueHour !== undefined };

@@ -20,6 +20,57 @@ function db() {
   return _db;
 }
 
+// Spiegel van TaskMvpRepository._rollingInstanceData in de app: één open instance per rolling-template.
+function rollingInstanceData(templateId, t, lastDone) {
+  const now = new Date();
+  const from = !lastDone || t.intervalValue <= 0
+    ? (lastDone ?? now)
+    : new Date(lastDone.getFullYear(), lastDone.getMonth(), lastDone.getDate() + t.intervalValue);
+  return {
+    templateId,
+    scheduledFor: Timestamp.fromDate(from),
+    dueAt: Timestamp.fromDate(from),
+    takeoverAllowedAt: Timestamp.fromDate(new Date(2100, 0, 1)), // nooit automatisch "missed"
+    status: "open",
+    claimedByUserId: null,
+    claimedAt: null,
+    completedByUserId: null,
+    completedAt: null,
+    coinsAwarded: t.coinsBase,
+    bonusReason: null,
+    title: t.title,
+    description: t.description ?? "",
+    groupId: t.groupId ?? null,
+    skillTypeIndex: t.skillTypeIndex ?? null,
+    isRolling: true,
+    lastCompletedAt: lastDone ? Timestamp.fromDate(lastDone) : null,
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+/** Zorgt dat een rolling-template precies één open instance heeft (laatste keer uit de voltooide instances). */
+async function ensureRollingInstance(guildId, templateId, t) {
+  const open = await guild(guildId)
+    .collection("taskInstances")
+    .where("templateId", "==", templateId)
+    .where("status", "in", ["open", "claimed"])
+    .get();
+  if (open.docs.some((d) => d.data().isRolling === true)) return false;
+  const done = await guild(guildId)
+    .collection("taskInstances")
+    .where("templateId", "==", templateId)
+    .where("status", "==", "completed")
+    .get();
+  let last = null;
+  for (const d of done.docs) {
+    const at = d.data().completedAt?.toDate?.();
+    if (at && (!last || at > last)) last = at;
+  }
+  await guild(guildId).collection("taskInstances").add(rollingInstanceData(templateId, t, last));
+  return true;
+}
+
 const guild = (id) => db().collection("guilds").doc(id);
 
 async function assertGuild(guildId) {
@@ -103,6 +154,7 @@ export async function createTasks({ guildId, tasks, groupId = null, allowDuplica
   }
 
   const created = [];
+  const rollingNew = [];
   if (!dryRun) {
     for (const part of chunk(toCreate, BATCH)) {
       const batch = db().batch();
@@ -119,9 +171,11 @@ export async function createTasks({ guildId, tasks, groupId = null, allowDuplica
           eventDoc(guildId, "created_template", { templateId: ref.id, payload: { title: t.title } }),
         );
         created.push({ id: ref.id, title: t.title });
+        if (data.scheduleType === "rolling") rollingNew.push({ id: ref.id, data });
       }
       await batch.commit();
     }
+    for (const r of rollingNew) await ensureRollingInstance(guildId, r.id, r.data);
   } else {
     toCreate.forEach(({ t }) => created.push({ id: "(dry-run)", title: t.title }));
   }
@@ -200,6 +254,8 @@ export async function updateTasks({ guildId, updates, dryRun = false }) {
       eventDoc(guildId, "updated_template", { templateId: u.id, payload: { title: patch.title ?? snap.data().title } }),
     );
     await batch.commit();
+    const merged = { ...snap.data(), ...rest };
+    if (merged.scheduleType === "rolling") await ensureRollingInstance(guildId, u.id, merged);
   }
   return { dryRun, updated, notFound };
 }

@@ -1,7 +1,9 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:household_rpg/data/models/enums.dart';
 
-enum TaskScheduleType { daily, weekly, monthly, everyXDays, custom }
+/// `rolling`: geen vaste dag of deadline; komt `intervalValue` dagen na de laatste keer
+/// terug (0 = altijd beschikbaar). Eén open instance per template.
+enum TaskScheduleType { daily, weekly, monthly, everyXDays, custom, rolling }
 
 enum TaskInstanceStatus { open, claimed, completed, missed, expired }
 
@@ -59,7 +61,9 @@ class TaskTemplate {
     );
 
     final skillIdx = m['skillTypeIndex'] as int?;
-    final skillType = (skillIdx != null && skillIdx >= 0 && skillIdx < SkillType.values.length)
+    final skillType = (skillIdx != null &&
+            skillIdx >= 0 &&
+            skillIdx < SkillType.values.length)
         ? SkillType.values[skillIdx]
         : null;
 
@@ -72,7 +76,8 @@ class TaskTemplate {
       scheduleType: schedule,
       intervalValue: ((m['intervalValue'] ?? 1) as num).toInt(),
       defaultAssigneeUserId: m['defaultAssigneeUserId'] as String?,
-      claimableByUserIds: List<String>.from(m['claimableByUserIds'] ?? const []),
+      claimableByUserIds:
+          List<String>.from(m['claimableByUserIds'] ?? const []),
       takeoverAfterMinutes: ((m['takeoverAfterMinutes'] ?? 0) as num).toInt(),
       carryOverPolicy: (m['carryOverPolicy'] ?? 'none') as String,
       active: (m['active'] ?? true) as bool,
@@ -96,7 +101,8 @@ class TaskTemplate {
         'carryOverPolicy': carryOverPolicy,
         'active': active,
         'dueHour': dueHour,
-        'scheduledDate': scheduledDate != null ? Timestamp.fromDate(scheduledDate!) : null,
+        'scheduledDate':
+            scheduledDate != null ? Timestamp.fromDate(scheduledDate!) : null,
         'skillTypeIndex': skillType?.index,
         'groupId': groupId,
         'updatedAt': FieldValue.serverTimestamp(),
@@ -121,6 +127,10 @@ class TaskInstance {
   final String? groupId;
   final SkillType? skillType;
 
+  /// Bij `rolling`-taken: geen deadline; `scheduledFor` is vanaf wanneer hij weer aan de beurt is.
+  final bool isRolling;
+  final DateTime? lastCompletedAt;
+
   const TaskInstance({
     required this.id,
     required this.templateId,
@@ -138,6 +148,8 @@ class TaskInstance {
     this.bonusReason,
     this.groupId,
     this.skillType,
+    this.isRolling = false,
+    this.lastCompletedAt,
   });
 
   static DateTime _dt(dynamic v) {
@@ -170,6 +182,9 @@ class TaskInstance {
       description: (m['description'] ?? '') as String,
       groupId: m['groupId'] as String?,
       skillType: _skillFromIndex(m['skillTypeIndex']),
+      isRolling: m['isRolling'] == true,
+      lastCompletedAt:
+          m['lastCompletedAt'] != null ? _dt(m['lastCompletedAt']) : null,
     );
   }
 
@@ -236,7 +251,9 @@ class TaskGroup {
 
   static TaskGroup fromMap(String id, Map<String, dynamic> m) {
     final skillIdx = m['skillTypeIndex'] as int?;
-    final skillType = (skillIdx != null && skillIdx >= 0 && skillIdx < SkillType.values.length)
+    final skillType = (skillIdx != null &&
+            skillIdx >= 0 &&
+            skillIdx < SkillType.values.length)
         ? SkillType.values[skillIdx]
         : null;
     return TaskGroup(

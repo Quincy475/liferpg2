@@ -45,6 +45,7 @@ server.registerTool("create_tasks", {
   title: "Taken in bulk aanmaken",
   description:
     `Maakt meerdere taken tegelijk aan in een huishouden. Titels die al bestaan worden overgeslagen. ` +
+    `schedule "rolling" = geen deadline, komt intervalDays dagen na de laatste keer terug (0 = altijd beschikbaar). ` +
     `Skills: ${SKILLS.join(", ")}. Tip: roep eerst aan met dryRun=true om te laten controleren.`,
   inputSchema: {
     guildId,
