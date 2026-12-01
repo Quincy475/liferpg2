@@ -23,14 +23,13 @@ class TaskMvpRepository {
   CollectionReference<Map<String, dynamic>> _groups(String guildId) =>
       _db.collection('guilds').doc(guildId).collection('taskGroups');
 
-  DocumentReference<Map<String, dynamic>> _user(String uid) => _db.collection('users').doc(uid);
+  DocumentReference<Map<String, dynamic>> _user(String uid) =>
+      _db.collection('users').doc(uid);
 
   // ---- Coöp-quests (taakgroepen) -----------------------------------------
   Stream<List<TaskGroup>> watchGroups(String guildId) {
-    return _groups(guildId)
-        .orderBy('title')
-        .snapshots()
-        .map((s) => s.docs.map((d) => TaskGroup.fromMap(d.id, d.data())).toList());
+    return _groups(guildId).orderBy('title').snapshots().map(
+        (s) => s.docs.map((d) => TaskGroup.fromMap(d.id, d.data())).toList());
   }
 
   Future<String> createGroup({
@@ -57,7 +56,9 @@ class TaskMvpRepository {
     required TaskGroup input,
     required String actorUserId,
   }) async {
-    await _groups(guildId).doc(input.id).set(input.toMap(), SetOptions(merge: true));
+    await _groups(guildId)
+        .doc(input.id)
+        .set(input.toMap(), SetOptions(merge: true));
     await _logEvent(
       guildId: guildId,
       actorUserId: actorUserId,
@@ -73,9 +74,11 @@ class TaskMvpRepository {
     required String groupId,
     required String actorUserId,
   }) async {
-    final templates = await _templates(guildId).where('groupId', isEqualTo: groupId).get();
+    final templates =
+        await _templates(guildId).where('groupId', isEqualTo: groupId).get();
     for (final doc in templates.docs) {
-      await removeOpenInstancesForTemplate(guildId: guildId, templateId: doc.id);
+      await removeOpenInstancesForTemplate(
+          guildId: guildId, templateId: doc.id);
       await _templates(guildId).doc(doc.id).delete();
     }
     final snap = await _groups(guildId).doc(groupId).get();
@@ -94,7 +97,8 @@ class TaskMvpRepository {
         .where('active', isEqualTo: true)
         .orderBy('title')
         .snapshots()
-        .map((s) => s.docs.map((d) => TaskTemplate.fromMap(d.id, d.data())).toList());
+        .map((s) =>
+            s.docs.map((d) => TaskTemplate.fromMap(d.id, d.data())).toList());
   }
 
   Future<void> createTemplate({
@@ -121,7 +125,9 @@ class TaskMvpRepository {
     required TaskTemplate input,
     required String actorUserId,
   }) async {
-    await _templates(guildId).doc(input.id).set(input.toMap(), SetOptions(merge: true));
+    await _templates(guildId)
+        .doc(input.id)
+        .set(input.toMap(), SetOptions(merge: true));
     await _logEvent(
       guildId: guildId,
       actorUserId: actorUserId,
@@ -160,15 +166,100 @@ class TaskMvpRepository {
         .where('scheduledFor', isLessThanOrEqualTo: end)
         .orderBy('scheduledFor')
         .snapshots()
-        .map((s) => s.docs.map((d) => TaskInstance.fromMap(d.id, d.data())).toList());
+        .map((s) =>
+            s.docs.map((d) => TaskInstance.fromMap(d.id, d.data())).toList());
   }
 
-  Stream<List<TaskEvent>> watchRecentEvents({required String guildId, int limit = 60}) {
+  Stream<List<TaskEvent>> watchRecentEvents(
+      {required String guildId, int limit = 60}) {
     return _events(guildId)
         .orderBy('at', descending: true)
         .limit(limit)
         .snapshots()
-        .map((s) => s.docs.map((d) => TaskEvent.fromMap(d.id, d.data())).toList());
+        .map((s) =>
+            s.docs.map((d) => TaskEvent.fromMap(d.id, d.data())).toList());
+  }
+
+  /// Open (open/geclaimd) rolling-instances: taken zonder deadline die terugkomen
+  /// een aantal dagen na de laatste keer. Los van de weekweergave.
+  Stream<List<TaskInstance>> watchRollingInstances(String guildId) {
+    return _instances(guildId)
+        .where('isRolling', isEqualTo: true)
+        .where('status', whereIn: ['open', 'claimed'])
+        .snapshots()
+        .map((s) =>
+            s.docs.map((d) => TaskInstance.fromMap(d.id, d.data())).toList());
+  }
+
+  /// Zorgt dat elke actieve rolling-template precies één open instance heeft.
+  Future<void> ensureRollingInstances({required String guildId}) async {
+    final templates = await _templates(guildId)
+        .where('active', isEqualTo: true)
+        .where('scheduleType', isEqualTo: TaskScheduleType.rolling.name)
+        .get();
+    if (templates.docs.isEmpty) return;
+
+    final open = await _instances(guildId)
+        .where('isRolling', isEqualTo: true)
+        .where('status', whereIn: ['open', 'claimed']).get();
+    final covered = open.docs.map((d) => d.data()['templateId']).toSet();
+
+    final batch = _db.batch();
+    var writes = 0;
+    for (final doc in templates.docs) {
+      if (covered.contains(doc.id)) continue;
+      final t = TaskTemplate.fromMap(doc.id, doc.data());
+
+      // laatste keer = nieuwste voltooide instance van dit template
+      final done = await _instances(guildId)
+          .where('templateId', isEqualTo: doc.id)
+          .where('status', isEqualTo: 'completed')
+          .get();
+      DateTime? last;
+      for (final d in done.docs) {
+        final at = d.data()['completedAt'];
+        if (at is Timestamp && (last == null || at.toDate().isAfter(last))) {
+          last = at.toDate();
+        }
+      }
+      batch.set(_instances(guildId).doc(), _rollingInstanceData(t, last));
+      writes++;
+    }
+    if (writes > 0) await batch.commit();
+  }
+
+  /// Vanaf wanneer een rolling-taak weer aan de beurt is.
+  static DateTime rollingAvailableFrom(DateTime? lastDone, int intervalDays) {
+    final now = DateTime.now();
+    if (lastDone == null || intervalDays <= 0) return lastDone ?? now;
+    return DateTime(lastDone.year, lastDone.month, lastDone.day + intervalDays);
+  }
+
+  Map<String, dynamic> _rollingInstanceData(
+      TaskTemplate t, DateTime? lastDone) {
+    final from = rollingAvailableFrom(lastDone, t.intervalValue);
+    return {
+      'templateId': t.id,
+      'scheduledFor': Timestamp.fromDate(from),
+      'dueAt': Timestamp.fromDate(from),
+      // nooit automatisch 'missed': ver in de toekomst
+      'takeoverAllowedAt': Timestamp.fromDate(DateTime(2100)),
+      'status': 'open',
+      'claimedByUserId': null,
+      'claimedAt': null,
+      'completedByUserId': null,
+      'completedAt': null,
+      'coinsAwarded': t.coinsBase,
+      'bonusReason': null,
+      'title': t.title,
+      'description': t.description,
+      'groupId': t.groupId,
+      'skillTypeIndex': t.skillType?.index,
+      'isRolling': true,
+      'lastCompletedAt': lastDone != null ? Timestamp.fromDate(lastDone) : null,
+      'createdAt': FieldValue.serverTimestamp(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    };
   }
 
   Future<void> ensureUpcomingInstances({
@@ -176,11 +267,13 @@ class TaskMvpRepository {
     required DateTime from,
     required DateTime to,
   }) async {
-    final templates = await _templates(guildId).where('active', isEqualTo: true).get();
+    final templates =
+        await _templates(guildId).where('active', isEqualTo: true).get();
     final batch = _db.batch();
 
     for (final doc in templates.docs) {
       final t = TaskTemplate.fromMap(doc.id, doc.data());
+      if (t.scheduleType == TaskScheduleType.rolling) continue; // eigen flow
       final generated = _generateDates(t, from, to);
 
       for (final scheduled in generated) {
@@ -340,6 +433,12 @@ class TaskMvpRepository {
       if (status == 'completed' || status == 'missed' || status == 'expired') {
         throw StateError('Task already closed');
       }
+      // lezen vóór schrijven: template voor een eventuele volgende rolling-instance
+      final isRolling = m['isRolling'] == true;
+      final tmplSnap = isRolling
+          ? await tx
+              .get(_templates(guildId).doc((m['templateId'] ?? '') as String))
+          : null;
 
       final base = ((m['coinsAwarded'] ?? 0) as num).toInt();
       final bonus = (m['bonusReason'] == 'carry_over_double') ? base : 0;
@@ -363,6 +462,17 @@ class TaskMvpRepository {
             'coinsAwarded': total,
           },
           SetOptions(merge: true));
+
+      final tmplData = tmplSnap?.data();
+      if (tmplSnap != null &&
+          tmplData != null &&
+          (tmplData['active'] ?? true) == true) {
+        final t = TaskTemplate.fromMap(tmplSnap.id, tmplData);
+        if (t.scheduleType == TaskScheduleType.rolling) {
+          tx.set(_instances(guildId).doc(),
+              _rollingInstanceData(t, DateTime.now()));
+        }
+      }
 
       tx.set(
           userRef,
@@ -399,7 +509,8 @@ class TaskMvpRepository {
     required String guildId,
     required String groupId,
   }) async {
-    final instSnap = await _instances(guildId).where('groupId', isEqualTo: groupId).get();
+    final instSnap =
+        await _instances(guildId).where('groupId', isEqualTo: groupId).get();
     if (instSnap.docs.isEmpty) return;
 
     // Alleen niet-gemiste/verlopen instances tellen mee voor "klaar".
@@ -408,18 +519,24 @@ class TaskMvpRepository {
       return s != 'missed' && s != 'expired';
     }).toList();
     if (relevant.isEmpty) return;
-    final allDone = relevant.every((d) => (d.data()['status'] ?? '') == 'completed');
+    final allDone =
+        relevant.every((d) => (d.data()['status'] ?? '') == 'completed');
     if (!allDone) return;
 
     final groupSnap = await _groups(guildId).doc(groupId).get();
     final bonus = ((groupSnap.data()?['bonusCoins'] ?? 0) as num).toInt();
     final title = (groupSnap.data()?['title'] ?? '') as String;
 
-    final members = await _db.collection('users').where('guildId', isEqualTo: guildId).get();
-    final periodKey = '${groupId}_${relevant.length}'; // wisselt als de groep groeit/krimpt
+    final members = await _db
+        .collection('users')
+        .where('guildId', isEqualTo: guildId)
+        .get();
+    final periodKey =
+        '${groupId}_${relevant.length}'; // wisselt als de groep groeit/krimpt
 
     for (final mdoc in members.docs) {
-      final paid = List<String>.from(mdoc.data()['bonusPaidForGroups'] ?? const []);
+      final paid =
+          List<String>.from(mdoc.data()['bonusPaidForGroups'] ?? const []);
       if (paid.contains(periodKey)) continue;
       await mdoc.reference.set({
         if (bonus > 0) 'coins': FieldValue.increment(bonus),
@@ -443,8 +560,7 @@ class TaskMvpRepository {
   }) async {
     final q = await _instances(guildId)
         .where('templateId', isEqualTo: templateId)
-        .where('status', whereIn: ['open', 'claimed'])
-        .get();
+        .where('status', whereIn: ['open', 'claimed']).get();
     final batch = _db.batch();
     for (final doc in q.docs) {
       batch.delete(doc.reference);
@@ -460,15 +576,17 @@ class TaskMvpRepository {
   }) async {
     final q = await _instances(guildId)
         .where('templateId', isEqualTo: templateId)
-        .where('status', whereIn: ['open', 'claimed'])
-        .get();
+        .where('status', whereIn: ['open', 'claimed']).get();
     final batch = _db.batch();
     for (final doc in q.docs) {
-      batch.set(doc.reference, {
-        'title': newTitle,
-        'coinsAwarded': newCoins,
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+      batch.set(
+          doc.reference,
+          {
+            'title': newTitle,
+            'coinsAwarded': newCoins,
+            'updatedAt': FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true));
     }
     await batch.commit();
   }
@@ -483,17 +601,19 @@ class TaskMvpRepository {
     final q = await _instances(guildId)
         .where('templateId', isEqualTo: templateId)
         .where('scheduledFor', isGreaterThanOrEqualTo: todayStart)
-        .where('status', whereIn: ['open', 'claimed'])
-        .get();
+        .where('status', whereIn: ['open', 'claimed']).get();
 
     final batch = _db.batch();
     for (final doc in q.docs) {
-      batch.set(doc.reference, {
-        'status': 'claimed',
-        'claimedByUserId': userId,
-        'claimedAt': FieldValue.serverTimestamp(),
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+      batch.set(
+          doc.reference,
+          {
+            'status': 'claimed',
+            'claimedByUserId': userId,
+            'claimedAt': FieldValue.serverTimestamp(),
+            'updatedAt': FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true));
     }
     await batch.commit();
     final tmplSnap = await _templates(guildId).doc(templateId).get();
@@ -518,17 +638,19 @@ class TaskMvpRepository {
         .where('templateId', isEqualTo: templateId)
         .where('scheduledFor', isGreaterThanOrEqualTo: todayStart)
         .where('claimedByUserId', isEqualTo: userId)
-        .where('status', whereIn: ['open', 'claimed'])
-        .get();
+        .where('status', whereIn: ['open', 'claimed']).get();
 
     final batch = _db.batch();
     for (final doc in q.docs) {
-      batch.set(doc.reference, {
-        'status': 'open',
-        'claimedByUserId': null,
-        'claimedAt': null,
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+      batch.set(
+          doc.reference,
+          {
+            'status': 'open',
+            'claimedByUserId': null,
+            'claimedAt': null,
+            'updatedAt': FieldValue.serverTimestamp(),
+          },
+          SetOptions(merge: true));
     }
     await batch.commit();
     final tmplSnap = await _templates(guildId).doc(templateId).get();
@@ -575,7 +697,8 @@ class TaskMvpRepository {
   }
 
   DateTime _defaultDueAt(TaskTemplate t, DateTime scheduled) {
-    return DateTime(scheduled.year, scheduled.month, scheduled.day, t.dueHour, 0);
+    return DateTime(
+        scheduled.year, scheduled.month, scheduled.day, t.dueHour, 0);
   }
 
   List<DateTime> _generateDates(TaskTemplate t, DateTime from, DateTime to) {
